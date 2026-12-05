@@ -37,4 +37,8 @@ version = { attr = "sea_route.__version__" }
 pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-ra -q"
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # fastapi 0.165 imports opentelemetry._logs, which opentelemetry-api 1.46 deprecates. Not this project's code.
+    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",
+]

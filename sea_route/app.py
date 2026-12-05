@@ -6,6 +6,7 @@ import hmac
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from datetime import datetime
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -17,7 +18,7 @@ from . import __version__
 from .ports import search_ports
 from .routing import AVOIDABLE_PASSAGES, Point, RouteError, prepare_network, route_leg
 from .schedule import port_calls, sea_days
-from .zones import eca_area, piracy_area
+from .zones import eca_area, land_area, piracy_area
 
 MAX_WAYPOINTS = 12
 
@@ -28,6 +29,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     prepare_network()
     eca_area()
     piracy_area()
+    land_area()
     yield
 
 
@@ -67,6 +69,8 @@ class RouteRequest(BaseModel):
     sea_margin_pct: float = Field(default=0, ge=0, le=100)
     start_time: datetime | None = None
     legs: list[LegOptions] | None = None
+    # Count the straight stretches between the points and the sea network in every distance, time and line.
+    include_off_network: bool = False
 
     @field_validator("start_time")
     @classmethod
@@ -100,7 +104,7 @@ def route(request: RouteRequest) -> dict:
     legs = []
     try:
         for origin, destination, option in zip(points, points[1:], options):
-            leg = route_leg(origin, destination, request.avoid)
+            leg = route_leg(origin, destination, request.avoid, request.include_off_network)
             speed = option.speed_knots if option.speed_knots is not None else request.speed_knots
             margin = option.sea_margin_pct if option.sea_margin_pct is not None else request.sea_margin_pct
             legs.append((leg, speed, margin, sea_days(leg.distance_nm, speed, margin)))
@@ -121,6 +125,12 @@ def route(request: RouteRequest) -> dict:
         "sea_days": round(sum(leg_days), 4),
         "port_days": sum(days_in_port),
         "duration_days": round(sum(leg_days) + sum(days_in_port), 4),
+        # What distance_nm and everything built on it count: "network" as before, or "corrected".
+        "distance_basis": "corrected" if request.include_off_network else "network",
+        "network_nm": round(sum(leg.network_nm for leg, *_ in legs), 1),
+        "corrected_nm": round(sum(leg.corrected_nm for leg, *_ in legs), 1),
+        "off_network_nm": round(sum(leg.off_network_nm for leg, *_ in legs), 1),
+        "lower_bound": any(leg.off_network.lower_bound for leg, *_ in legs),
         "legs": [
             {
                 "distance_nm": leg.distance_nm,
@@ -132,6 +142,10 @@ def route(request: RouteRequest) -> dict:
                 "passages": leg.passages,
                 "warnings": leg.warnings,
                 "coordinates": leg.coordinates,
+                "network_nm": leg.network_nm,
+                "corrected_nm": leg.corrected_nm,
+                "off_network_nm": leg.off_network_nm,
+                "off_network": asdict(leg.off_network),
             }
             for leg, speed, margin, days in legs
         ],

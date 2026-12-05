@@ -1,11 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from shapely.geometry import Point as ShapelyPoint
+from shapely.geometry import box
 
+from sea_route import routing, zones
 from sea_route.app import app
+from sea_route.geo import foot_on_arc, great_circle_nm
 from sea_route.ports import search_ports
 from sea_route.routing import Point, RouteError, closed_passages, route_leg
 from sea_route.schedule import port_calls, sea_days
@@ -28,6 +32,8 @@ RAS_TANURA = Point(50.17, 26.65)
 SALALAH = Point(54.0, 16.95)
 LAGOS = Point(3.39, 6.42)
 DOUALA = Point(9.7, 4.05)
+DUQM = Point(57.7, 19.65)
+ISKENDERUN = Point(36.1667, 36.5833)
 
 client = TestClient(app)
 
@@ -357,3 +363,213 @@ def test_token_is_enforced_when_configured(monkeypatch):
     assert client.get("/ports", params={"q": "rotter"}).status_code == 401
     assert client.get("/ports", params={"q": "rotter"}, headers={"X-Sea-Route-Token": "test-token"}).status_code == 200
     assert client.get("/health").status_code == 200
+
+
+# A made-up lane along the equator in the middle of the Atlantic, clear of every zone: three nodes, 120 nm apart.
+LANE = [(-30.0, 0.0), (-28.0, 0.0), (-26.0, 0.0)]
+LANE_NM = great_circle_nm(LANE[0], LANE[1]) + great_circle_nm(LANE[1], LANE[2])
+
+
+@pytest.fixture
+def lane(monkeypatch):
+    """Stands in for searoute: every leg runs along LANE, whatever its two points are."""
+
+    def fake_searoute(*_args, **_kwargs):
+        return SimpleNamespace(
+            geometry={"coordinates": [list(node) for node in LANE]},
+            properties={"length": LANE_NM, "traversed_passages": []},
+        )
+
+    monkeypatch.setattr(routing.sr, "searoute", fake_searoute)
+
+
+def with_land(monkeypatch, west, south, east, north):
+    monkeypatch.setattr(zones, "land_area", lambda: box(west, south, east, north))
+
+
+def test_foot_on_arc_finds_the_nearest_place_ahead_of_the_first_node():
+    foot, along_nm = foot_on_arc((-29.5, 0.2), LANE[0], LANE[1])
+    assert foot == pytest.approx((-29.5, 0.0), abs=1e-6)
+    assert along_nm == pytest.approx(30.0, abs=0.1)
+
+
+@pytest.mark.parametrize("point", [(-30.5, 0.2), (-30.0, -1.0), LANE[0]])
+def test_foot_on_arc_has_nothing_for_a_point_level_with_the_node_or_behind_it(point):
+    assert foot_on_arc(point, LANE[0], LANE[1]) is None
+
+
+def test_without_the_option_a_leg_is_what_it_always_was(lane):
+    leg = route_leg(Point(-30.5, -1.0), Point(-25.5, 0.5))
+    assert leg.distance_nm == leg.network_nm == round(LANE_NM, 1)
+    assert leg.coordinates == ((-30.5, -1.0), *LANE, (-25.5, 0.5))
+    assert leg.warnings == ("Origin is 67 nm from the sea network. Check the location",)
+
+
+def test_corrected_distance_adds_both_straight_stretches(lane):
+    start, end = Point(-30.5, -1.0), Point(-25.5, 0.5)
+    leg = route_leg(start, end, include_off_network=True)
+    origin_nm = great_circle_nm((start.lon, start.lat), LANE[0])
+    destination_nm = great_circle_nm(LANE[-1], (end.lon, end.lat))
+    assert leg.off_network.origin_nm == pytest.approx(origin_nm, abs=0.1)
+    assert leg.off_network.destination_nm == pytest.approx(destination_nm, abs=0.1)
+    assert leg.off_network_nm == pytest.approx(origin_nm + destination_nm, abs=0.1)
+    assert leg.distance_nm == leg.corrected_nm == pytest.approx(LANE_NM + origin_nm + destination_nm, abs=0.1)
+    assert leg.network_nm == round(LANE_NM, 1)
+    assert leg.off_network.passed_nodes == 0
+    assert leg.coordinates == ((-30.5, -1.0), *LANE, (-25.5, 0.5))
+
+
+def test_both_distances_come_with_either_option(lane):
+    plain = route_leg(Point(-30.5, -1.0), Point(-25.5, 0.5))
+    corrected = route_leg(Point(-30.5, -1.0), Point(-25.5, 0.5), include_off_network=True)
+    assert (plain.network_nm, plain.corrected_nm, plain.off_network) == (
+        corrected.network_nm,
+        corrected.corrected_nm,
+        corrected.off_network,
+    )
+    assert plain.distance_nm < corrected.distance_nm
+
+
+def test_a_vessel_past_the_first_node_does_not_sail_back_to_it(lane):
+    # 30 nm along the first hop and 12 nm north of it. The nearest node lies behind.
+    start = (-29.5, 0.2)
+    leg = route_leg(Point(*start), Point(-26.0, 0.0), include_off_network=True)
+    by_the_node = great_circle_nm(start, LANE[0]) + LANE_NM
+    assert leg.off_network.passed_nodes == 1
+    assert leg.off_network.origin_nm == pytest.approx(12.0, abs=0.1)
+    assert leg.corrected_nm == pytest.approx(12.0 + LANE_NM - 30.0, abs=0.2)
+    assert leg.corrected_nm < leg.network_nm < by_the_node
+    assert leg.coordinates[1] == pytest.approx((-29.5, 0.0), abs=1e-6)
+    assert LANE[0] not in leg.coordinates
+
+
+def test_a_port_short_of_the_last_node_does_not_overshoot_it(lane):
+    there = route_leg(Point(-30.0, 0.0), Point(-26.5, -0.2), include_off_network=True)
+    back = route_leg(Point(-26.5, -0.2), Point(-30.0, 0.0), include_off_network=True)
+    assert there.off_network.passed_nodes == 1
+    assert there.corrected_nm == pytest.approx(LANE_NM - 30.0 + 12.0, abs=0.2)
+    assert LANE[-1] not in there.coordinates
+    # The made-up lane has one direction, so the way back is not compared: its ends would sit on the wrong nodes.
+    assert back.network_nm == there.network_nm
+
+
+@pytest.mark.parametrize("lon, lat", [(-29.9, 0.5), (-29.5, 0.2), (-29.2, -0.7), (-30.4, 0.3), (-28.9, 1.0)])
+def test_the_straight_stretch_is_never_longer_than_the_one_to_the_nearest_node(lane, lon, lat):
+    leg = route_leg(Point(lon, lat), Point(-26.0, 0.0), include_off_network=True)
+    assert leg.off_network.origin_nm <= great_circle_nm((lon, lat), LANE[0]) + 0.05
+    assert leg.corrected_nm <= great_circle_nm((lon, lat), LANE[0]) + LANE_NM + 0.05
+
+
+def test_without_land_data_the_stretches_are_a_lower_bound(lane):
+    leg = route_leg(Point(-30.5, -1.0), Point(-25.5, 0.5), include_off_network=True)
+    assert leg.off_network.land_checked is False
+    assert leg.off_network.crosses_land is None
+    assert leg.off_network.lower_bound is True
+    assert leg.off_network.significant is True
+    assert any("not checked against land" in warning for warning in leg.warnings)
+
+
+def test_a_short_stretch_is_a_lower_bound_without_a_warning(lane):
+    leg = route_leg(Point(-30.1, -0.1), Point(-26.0, 0.0), include_off_network=True)
+    assert leg.off_network.lower_bound is True
+    assert leg.off_network.significant is False
+    assert leg.warnings == ()
+
+
+def test_stretches_clear_of_land_are_not_a_lower_bound(lane, monkeypatch):
+    with_land(monkeypatch, -40.0, 10.0, -35.0, 15.0)
+    leg = route_leg(Point(-30.5, -1.0), Point(-25.5, 0.5), include_off_network=True)
+    assert leg.off_network.land_checked is True
+    assert leg.off_network.crosses_land is False
+    assert leg.off_network.lower_bound is False
+    assert not any("lower bound" in warning for warning in leg.warnings)
+
+
+def test_a_stretch_over_land_is_flagged(lane, monkeypatch):
+    # An island between the origin and its node.
+    with_land(monkeypatch, -30.4, -0.8, -30.1, -0.2)
+    leg = route_leg(Point(-30.5, -1.0), Point(-25.5, 0.5), include_off_network=True)
+    assert leg.off_network.land_checked is True
+    assert leg.off_network.crosses_land is True
+    assert leg.off_network.lower_bound is True
+    assert any("crosses land" in warning for warning in leg.warnings)
+
+
+def test_a_port_on_the_coast_is_not_a_land_crossing(lane, monkeypatch):
+    # Two nautical miles of the stretch lie over land, as they do for a port drawn just inside the coastline.
+    with_land(monkeypatch, -31.0, -1.5, -30.0, -0.97)
+    leg = route_leg(Point(-30.5, -1.0), Point(-26.0, 0.0), include_off_network=True)
+    assert leg.off_network.crosses_land is False
+
+
+def test_land_on_the_shorter_stretch_keeps_the_join_at_the_node(lane, monkeypatch):
+    # The way to the nearest place on the hop is blocked; the way to the node behind is open.
+    with_land(monkeypatch, -29.45, 0.02, -29.2, 0.3)
+    leg = route_leg(Point(-29.3, 0.5), Point(-26.0, 0.0), include_off_network=True)
+    assert leg.off_network.passed_nodes == 0
+    assert leg.off_network.crosses_land is False
+    assert leg.coordinates[1] == LANE[0]
+
+
+def test_ports_on_one_network_point_stay_a_straight_line_when_corrected():
+    plain = route_leg(Point(13.58, 41.21), Point(14.27, 40.84))  # Gaeta, Napoli
+    corrected = route_leg(Point(13.58, 41.21), Point(14.27, 40.84), include_off_network=True)
+    assert corrected.off_network.straight_line is True
+    assert corrected.distance_nm == plain.distance_nm == corrected.off_network_nm
+    assert corrected.coordinates == ((13.58, 41.21), (14.27, 40.84))
+
+
+def test_same_point_has_nothing_off_the_network():
+    leg = route_leg(ALIAGA, ALIAGA, include_off_network=True)
+    assert (leg.distance_nm, leg.off_network_nm, leg.off_network.lower_bound) == (0, 0, False)
+
+
+def test_corrected_distance_is_the_same_both_ways():
+    there = route_leg(DUQM, ISKENDERUN, include_off_network=True)
+    back = route_leg(ISKENDERUN, DUQM, include_off_network=True)
+    assert there.distance_nm == pytest.approx(back.distance_nm, abs=0.2)
+    assert there.off_network_nm == pytest.approx(back.off_network_nm, abs=0.2)
+
+
+def test_duqm_joins_the_lane_ahead_instead_of_the_node_out_at_sea():
+    # The node nearest to Duqm lies 76 nm out, away from the route. Sailing there first is never done.
+    leg = route_leg(DUQM, ISKENDERUN, include_off_network=True)
+    assert leg.off_network.passed_nodes == 1
+    assert leg.off_network.origin_nm < 40
+    assert leg.corrected_nm < leg.network_nm
+    assert leg.corrected_nm == pytest.approx(2701, abs=5)
+
+
+def test_route_endpoint_keeps_the_network_distance_by_default():
+    points = [{"lon": DUQM.lon, "lat": DUQM.lat}, {"lon": ISKENDERUN.lon, "lat": ISKENDERUN.lat}]
+    data = client.post("/route", json={"waypoints": points}).json()
+    leg = data["legs"][0]
+    assert data["distance_basis"] == "network"
+    assert data["distance_nm"] == leg["distance_nm"] == leg["network_nm"] == data["network_nm"]
+    assert leg["corrected_nm"] == data["corrected_nm"] != leg["distance_nm"]
+    assert leg["off_network_nm"] == data["off_network_nm"]
+    assert set(leg["off_network"]) == {
+        "origin_nm",
+        "destination_nm",
+        "passed_nodes",
+        "straight_line",
+        "land_checked",
+        "crosses_land",
+        "lower_bound",
+        "significant",
+    }
+    assert data["lower_bound"] is True
+
+
+def test_route_endpoint_counts_the_stretches_when_asked():
+    points = [{"lon": ALIAGA.lon, "lat": ALIAGA.lat}, {"lon": ALEXANDRIA.lon, "lat": ALEXANDRIA.lat}]
+    plain = client.post("/route", json={"waypoints": points, "speed_knots": 10}).json()
+    data = client.post("/route", json={"waypoints": points, "speed_knots": 10, "include_off_network": True}).json()
+    assert data["distance_basis"] == "corrected"
+    assert data["distance_nm"] == data["corrected_nm"] == plain["corrected_nm"]
+    assert data["network_nm"] == plain["distance_nm"]
+    assert data["distance_nm"] > plain["distance_nm"]
+    assert data["sea_days"] == pytest.approx(data["distance_nm"] / 240, abs=1e-3)
+    assert data["sea_days"] > plain["sea_days"]
+    assert data["legs"][0]["coordinates"][0] == [ALIAGA.lon, ALIAGA.lat]
+    assert data["legs"][0]["coordinates"][-1] == [ALEXANDRIA.lon, ALEXANDRIA.lat]
