@@ -1,4 +1,4 @@
-"""How far a route runs inside an Emission Control Area or a piracy risk area."""
+"""How far a line runs inside an Emission Control Area, a piracy risk area or, where the data is installed, land."""
 from __future__ import annotations
 
 import json
@@ -19,6 +19,8 @@ from .geo import great_circle_nm
 # runs these handlers in a thread pool.
 _prepared_lock = threading.Lock()
 
+LAND_FILE = "land.geojson"
+
 
 def _load_area(filename: str) -> BaseGeometry:
     data = json.loads(files("sea_route.data").joinpath(filename).read_text(encoding="utf-8"))
@@ -35,6 +37,14 @@ def eca_area() -> BaseGeometry:
 @lru_cache(maxsize=1)
 def piracy_area() -> BaseGeometry:
     return _load_area("piracy.geojson")
+
+
+@lru_cache(maxsize=1)
+def land_area() -> BaseGeometry | None:
+    """The land, or None where land.geojson is not installed. scripts/build_land.py builds the file."""
+    if not files("sea_route.data").joinpath(LAND_FILE).is_file():
+        return None
+    return _load_area(LAND_FILE)
 
 
 def _unbroken_stretches(line: Sequence[tuple[float, float]]) -> list[list[tuple[float, float]]]:
@@ -84,3 +94,9 @@ def eca_distance_nm(line: Sequence[tuple[float, float]]) -> float:
 def piracy_distance_nm(line: Sequence[tuple[float, float]]) -> float:
     """Nautical miles of the line inside a piracy risk area. Indicative: see the README."""
     return _distance_inside_nm(line, piracy_area())
+
+
+def land_distance_nm(line: Sequence[tuple[float, float]]) -> float | None:
+    """Nautical miles of the line over land, or None when there is no land data to check against."""
+    area = land_area()
+    return None if area is None else _distance_inside_nm(line, area)
