@@ -53,9 +53,48 @@ curl -X POST localhost:5018/route -H 'Content-Type: application/json' -d '{
 | `sea_margin_pct` | Percentage added to time at sea for weather, current and routing. Default 0. |
 | `start_time` | Arrival at the first port, with a time zone. Without it, port calls have no dates. |
 | `legs` | Optional list with `speed_knots` and `sea_margin_pct` for each leg. |
+| `include_off_network` | `true` counts the stretches between your points and the sea network. Default `false`. See below. |
 
 A route that cannot be sailed with the selected passages closed returns `422`, not zero miles. A point far from
 the sea network gets a warning on its leg.
+
+## Distance off the sea network
+
+The network starts at the node nearest to each point, and `distance_nm` runs along the network only. A vessel at
+sea or a port far from a node is then short by the stretch in between, at both ends.
+
+Every leg says how much that is, whatever you ask for:
+
+| Field | Meaning |
+|---|---|
+| `network_nm` | The distance along the network. This is what `distance_nm` is by default. |
+| `corrected_nm` | The network part that is sailed plus the two straight stretches. |
+| `off_network_nm` | The two straight stretches together. |
+| `off_network.origin_nm`, `destination_nm` | Each stretch. |
+| `off_network.passed_nodes` | Ends whose nearest node lay behind them: 0, 1 or 2. |
+| `off_network.straight_line` | The whole leg is one straight line, because both ends share one network point. |
+| `off_network.land_checked`, `crosses_land` | Whether the stretches were checked against land, and the result. |
+| `off_network.lower_bound` | A stretch was not checked against land, or crosses it. That part can only be longer. |
+| `off_network.significant` | The stretches add up to more than 25 nm. |
+
+The route as a whole has `network_nm`, `corrected_nm`, `off_network_nm`, `lower_bound` and `distance_basis`.
+
+Send `"include_off_network": true` and the corrected distance becomes the answer: `distance_nm`, `eca_nm`,
+`piracy_nm`, `sea_days`, the port calls and the drawn line all count the stretches, `distance_basis` is
+`"corrected"`, and a leg whose stretches are significant and a lower bound gets a warning. Without it nothing
+changes for a caller that knows only the old fields.
+
+- **A node behind the point is not sailed back to.** The nearest node can lie behind a vessel, or out at sea on
+  the wrong side of a port. The route then joins the network at the nearest place on its first hop. That stretch is
+  never longer than the one to the node. Duqm to Iskenderun: the node is 76 nm out to sea, the route joins 30 nm
+  from the port, and the corrected distance is 2,701 nm, not 2,818 nm.
+- **A stretch is a straight line.** It can cross land. `scripts/build_land.py` builds `sea_route/data/land.geojson`
+  from Natural Earth; with that file the stretches are checked, and a stretch with more than 3 nm over land is
+  flagged. The file is not in the repository yet, so every stretch is reported as a lower bound.
+- **The corrected distance is not always the longer one.** It is shorter than the network distance when the
+  hop it leaves out is longer than the stretches it adds.
+- **It does not straighten the network.** Tema to Lagos still follows the network's detour south: 295 nm
+  corrected, where the straight line is 211 nm.
 
 ## Find a port
 
@@ -68,8 +107,9 @@ curl 'localhost:5018/ports?q=rotterdam'
 - The Northwest Passage is always closed. searoute drops that default as soon as you pass a list, and a closed
   Suez would then route Istanbul to Shanghai through the Arctic.
 - Closing Suez alone can send a route through Panama. Close `panama` too if you want the Cape of Good Hope.
-- The distance follows the sea network. The drawn line also reaches your two points, which can be far from it:
-  the network is coarse near many ports, so a warning means "check this", not "this is wrong".
+- By default the distance follows the sea network only. The drawn line also reaches your two points, which can be
+  far from it: the network is coarse near many ports, so a warning means "check this", not "this is wrong". See
+  "Distance off the sea network" for the distance that counts those stretches.
 - Two nearby ports can land on the same network point. The leg then shows the straight line between them with a
   warning, which is a lower bound and can cross land.
 
